@@ -1,0 +1,9 @@
+carla
+gymnasium
+stable-baselines3
+pygame==2.5.0
+matplotlib==3.7.1
+tensorboard==2.14.0
+numpy==1.24.3
+tqdm
+rich
