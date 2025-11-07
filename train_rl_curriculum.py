@@ -461,23 +461,23 @@ def main():
         {
             "name": "phase_1_easy",
             "vehicles": 40,
-            "steps": 500_000,
+            "steps": 200_000,        # Reduced from 500k (~40% fewer steps)
             "episode_length": 500,
-            "description": "Low traffic - Learning basics"
+            "description": "Low traffic - Learning basic phase switching"
         },
         {
             "name": "phase_2_medium",
             "vehicles": 80,
-            "steps": 750_000,
+            "steps": 500_000,        # Reduced from 750k (~33% fewer steps)
             "episode_length": 750,
-            "description": "Medium traffic - Increasing complexity"
+            "description": "Medium traffic - Learning to balance queues"
         },
         {
             "name": "phase_3_hard",
             "vehicles": 120,
-            "steps": 100_0000,
+            "steps": 700_000,        # Reduced from 1M (~40% fewer steps)
             "episode_length": 1000,
-            "description": "High traffic - Full challenge"
+            "description": "High traffic - Optimizing for throughput"
         },
     ]
     

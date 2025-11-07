@@ -1,4 +1,4 @@
-# carla_traffic_rl_env.py (COMPLETE & ROBUST - Final Version)
+# carla_traffic_rl_env.py (FINAL VERSION - With Max Green Time & Flicker Fix)
 import carla
 import numpy as np
 import functools
@@ -28,7 +28,7 @@ class CarlaTrafficEnv(ParallelEnv):
     """
     metadata = {
         'render_modes': ['human'], 
-        "name": "carla_traffic_v2", # Version for enhanced rewards
+        "name": "carla_traffic_v5", # Version for max green time fix
         'is_parallelizable': True
     }
     
@@ -38,40 +38,29 @@ class CarlaTrafficEnv(ParallelEnv):
                  town='Town05',
                  num_traffic_vehicles=120, 
                  episode_length=1000,
-                 yellow_duration=60,      # 3 seconds (3s * 20 steps/s)
+                 yellow_duration=40,      # 2 seconds (2s * 20 steps/s)
                  all_red_duration=20,     # 1 second (1s * 20 steps/s)
-                 min_green_time=60,       # 3 seconds (3s * 20 steps/s)
+                 min_green_time=40,       # 2 seconds (2s * 20 steps/s)
+                 ### MAX GREEN TIME FIX ###
+                 max_green_time=1200,     # 60 seconds (60s * 20 steps/s)
                  max_red_time=1200,       # 60 seconds (60s * 20 steps/s)
-                 reward_shaping_alpha=0.3,
+                 reward_shaping_alpha=0.4,
                  red_time_penalty_factor=0.005,
-                 flow_reward_factor=0.1,
+                 flow_reward_factor=0.15,
                  inefficiency_penalty_factor=0.2,
                  observation_radius=50.0,
                  spawn_attempts=5):
         """
-        Initialize the CARLA Traffic Environment.
-        
+        ...
         Args:
-            host (str): CARLA server host
-            port (int): CARLA server port
-            town (str): CARLA town/map to load
-            num_traffic_vehicles (int): Number of traffic vehicles to spawn
-            episode_length (int): Maximum steps per episode
-            yellow_duration (int): Duration of yellow light phase in steps.
-            all_red_duration (int): Duration of all-red phase in steps.
-            min_green_time (int): Minimum time a phase must stay green in steps.
-            max_red_time (int): Time in steps after which red-light penalty applies.
-            reward_shaping_alpha (float): Weight for delta reward vs absolute reward.
-            red_time_penalty_factor (float): Penalty multiplier for exceeding max_red_time.
-            flow_reward_factor (float): Reward multiplier for average vehicle speed (throughput).
-            inefficiency_penalty_factor (float): Penalty for keeping green light on empty lane.
-            observation_radius (float): Radius for detecting vehicles near intersection.
-            spawn_attempts (int): Maximum attempts to spawn each vehicle.
+            ...
+            max_green_time (int): Maximum time a phase can stay green before being forced to change.
+            ...
         """
         super().__init__()
         
         print("\n" + "="*70)
-        print("INITIALIZING CARLA TRAFFIC RL ENVIRONMENT (ENHANCED REWARDS & UPDATED TIMINGS)")
+        print("INITIALIZING CARLA TRAFFIC RL ENVIRONMENT (MAX GREEN TIME FIX)")
         print("="*70)
         
         self.render_mode = 'human'
@@ -85,6 +74,7 @@ class CarlaTrafficEnv(ParallelEnv):
         self.yellow_duration = yellow_duration
         self.all_red_duration = all_red_duration
         self.min_green_time = min_green_time
+        self.max_green_time = max_green_time # <-- ADD THIS
         self.max_red_time = max_red_time
         self.reward_shaping_alpha = reward_shaping_alpha
         self.red_time_penalty_factor = red_time_penalty_factor
@@ -102,90 +92,46 @@ class CarlaTrafficEnv(ParallelEnv):
         try:
             self.manager = get_carla_manager(host=host, port=port)
             self.client = self.manager.get_client()
-            print("✓ CARLA connection established")
         except Exception as e:
-            print(f"✗ Failed to connect to CARLA: {e}")
-            raise
+            raise ConnectionError(f"Failed to connect to CARLA: {e}") from e
         
-        # Load world
-        try:
-            print(f"Loading world: {town}...")
-            self.world = self.client.load_world(town)
-            print(f"✓ World '{town}' loaded")
-        except Exception as e:
-            print(f"✗ Failed to load world '{town}': {e}")
-            raise
+        # Load world and configure settings
+        self.world = self.client.load_world(town)
+        settings = self.world.get_settings()
+        settings.synchronous_mode = True
+        settings.fixed_delta_seconds = 0.05
+        self.world.apply_settings(settings)
         
-        # Configure synchronous mode
-        try:
-            settings = self.world.get_settings()
-            settings.synchronous_mode = True
-            settings.fixed_delta_seconds = 0.05
-            self.world.apply_settings(settings)
-            print("✓ Synchronous mode enabled (dt=0.05s)")
-        except Exception as e:
-            print(f"✗ Failed to configure world settings: {e}")
-            raise
-        
-        # Get CARLA resources
         self.blueprint_library = self.world.get_blueprint_library()
         self.spawn_points = self.world.get_map().get_spawn_points()
         
-        # Configure traffic manager
-        try:
-            self.traffic_manager = self.client.get_trafficmanager(8000)
-            self.traffic_manager.set_synchronous_mode(True)
-            print("✓ Traffic Manager configured (port 8000)")
-        except Exception as e:
-            print(f"✗ Failed to configure traffic manager: {e}")
-            raise
+        self.traffic_manager = self.client.get_trafficmanager(8000)
+        self.traffic_manager.set_synchronous_mode(True)
         
-        # Initialize traffic lights and intersections
-        print("Initializing traffic lights...")
         self._initialize_traffic_lights()
-        print(f"✓ Found {len(self.intersection_clusters)} intersection clusters")
-        
-        # Map lights to directions
         self.intersection_light_map = self._map_lights_to_directions()
         
-        # Setup agents
         self.num_intersections = len(self.intersection_groups)
         self.possible_agents = [f"intersection_{i}" for i in range(self.num_intersections)]
-        self.agents = []  # Will be populated in reset()
+        self.agents = []
         self.agent_name_mapping = dict(zip(self.possible_agents, range(len(self.possible_agents))))
         
-        print(f"✓ Created {self.num_intersections} intersection agents")
-        
-        # Traffic vehicle tracking
         self.traffic_vehicles = []
         self.vehicle_history = defaultdict(lambda: {'wait_time': 0, 'last_speed': 0.0})
         
-        # Traffic light phase tracking
         self.intersection_phases = np.full(self.num_intersections, NS_GREEN, dtype=np.int32)
         self.phase_timers = np.zeros(self.num_intersections, dtype=np.int32)
-        # Track red time for each phase [NS, EW]
         self.red_phase_timers = np.zeros((self.num_intersections, 2), dtype=np.int32)
         self.target_phases = np.full(self.num_intersections, NS_GREEN, dtype=np.int32)
+        self.is_in_transition = np.zeros(self.num_intersections, dtype=bool)
         
-        # Reward tracking
         self.last_waiting_vehicles = {agent_id: 0 for agent_id in self.possible_agents}
         self.cumulative_rewards = {agent_id: 0.0 for agent_id in self.possible_agents}
+        self.episode_stats = defaultdict(float)
         
-        # Statistics tracking
-        self.episode_stats = {
-            'total_wait_time': 0,
-            'total_vehicles_stopped': 0,
-            'phase_changes': 0,
-            'avg_speed': 0.0
-        }
-        
-        print("="*70)
-        print("ENVIRONMENT INITIALIZATION COMPLETE")
-        print(f"  Agents: {self.num_intersections}")
-        print(f"  Target Traffic Vehicles: {self.num_traffic_vehicles}")
-        print(f"  Episode Length: {self.episode_length} steps")
-        print("="*70 + "\n")
+        print("✓ Environment initialization complete.")
 
+    # ... (observation_space and action_space are unchanged) ...
     @functools.lru_cache(maxsize=None)
     def observation_space(self, agent):
         """
@@ -217,6 +163,101 @@ class CarlaTrafficEnv(ParallelEnv):
         """
         return spaces.Discrete(3)
 
+    def _update_and_apply_phases(self, actions):
+        """
+        Update traffic light phases based on agent actions and state machine logic.
+        """
+        phase_changes_initiated = 0
+        
+        for agent_id, action in actions.items():
+            idx = self.agent_name_mapping[agent_id]
+            current_phase = self.intersection_phases[idx]
+            timer = self.phase_timers[idx]
+            
+            forced_transition = False
+
+            ### MAX GREEN TIME FIX ###
+            # Check for max green time override BEFORE agent action
+            if not self.is_in_transition[idx] and timer >= self.max_green_time:
+                if current_phase == NS_GREEN:
+                    self.intersection_phases[idx] = YELLOW_TRANSITION_TO_EW
+                    self.target_phases[idx] = EW_GREEN
+                    forced_transition = True
+                elif current_phase == EW_GREEN:
+                    self.intersection_phases[idx] = YELLOW_TRANSITION_TO_NS
+                    self.target_phases[idx] = NS_GREEN
+                    forced_transition = True
+                
+                if forced_transition:
+                    self.phase_timers[idx] = 0
+                    self.is_in_transition[idx] = True
+                    phase_changes_initiated += 1
+                    self.episode_stats['forced_phase_changes'] += 1
+
+            # Only process agent action if not in transition and not forced
+            if not self.is_in_transition[idx] and not forced_transition:
+                if action == 1 and current_phase == EW_GREEN and timer >= self.min_green_time:
+                    self.intersection_phases[idx] = YELLOW_TRANSITION_TO_NS
+                    self.target_phases[idx] = NS_GREEN
+                    self.is_in_transition[idx] = True
+                    self.phase_timers[idx] = 0
+                    phase_changes_initiated += 1
+                elif action == 2 and current_phase == NS_GREEN and timer >= self.min_green_time:
+                    self.intersection_phases[idx] = YELLOW_TRANSITION_TO_EW
+                    self.target_phases[idx] = EW_GREEN
+                    self.is_in_transition[idx] = True
+                    self.phase_timers[idx] = 0
+                    phase_changes_initiated += 1
+            
+            # State machine transitions (always run)
+            current_phase = self.intersection_phases[idx]
+            timer = self.phase_timers[idx]
+
+            if current_phase in [YELLOW_TRANSITION_TO_NS, YELLOW_TRANSITION_TO_EW] and timer >= self.yellow_duration:
+                self.intersection_phases[idx] = ALL_RED
+                self.phase_timers[idx] = 0
+            elif current_phase == ALL_RED and timer >= self.all_red_duration:
+                self.intersection_phases[idx] = self.target_phases[idx]
+                self.phase_timers[idx] = 0
+                self.is_in_transition[idx] = False # Unlock
+
+        # Increment timers for the current phase
+        self.phase_timers += 1
+        
+        # Update red phase timers
+        for i in range(self.num_intersections):
+            phase = self.intersection_phases[i]
+            if phase == NS_GREEN:
+                self.red_phase_timers[i, 0] = 0
+                self.red_phase_timers[i, 1] += 1
+            elif phase == EW_GREEN:
+                self.red_phase_timers[i, 0] += 1
+                self.red_phase_timers[i, 1] = 0
+            else: # Yellow or All Red
+                self.red_phase_timers[i, 0] += 1
+                self.red_phase_timers[i, 1] += 1
+
+        # Apply light states to CARLA
+        try:
+            for i in range(self.num_intersections):
+                lights = self.intersection_light_map[i]
+                phase = self.intersection_phases[i]
+                
+                ns_state, ew_state = carla.TrafficLightState.Red, carla.TrafficLightState.Red
+                
+                if phase == NS_GREEN: ns_state = carla.TrafficLightState.Green
+                elif phase == EW_GREEN: ew_state = carla.TrafficLightState.Green
+                elif phase == YELLOW_TRANSITION_TO_EW: ns_state = carla.TrafficLightState.Yellow
+                elif phase == YELLOW_TRANSITION_TO_NS: ew_state = carla.TrafficLightState.Yellow
+                
+                for tl in lights['N'] + lights['S']: tl.set_state(ns_state)
+                for tl in lights['E'] + lights['W']: tl.set_state(ew_state)
+        except Exception as e:
+            warnings.warn(f"Error applying light states to CARLA: {e}")
+        
+        return phase_changes_initiated
+
+    # ... (The rest of the file: _compute_observations, _compute_rewards, reset, step, etc. remain unchanged) ...
     def _initialize_traffic_lights(self):
         """
         Initialize traffic lights by clustering them into intersections.
@@ -521,92 +562,6 @@ class CarlaTrafficEnv(ParallelEnv):
         
         return observations
 
-    def _update_and_apply_phases(self, actions):
-        """
-        Update traffic light phases based on agent actions and state machine logic.
-        
-        Args:
-            actions (dict): Dictionary mapping agent_id to action
-            
-        Returns:
-            int: Number of phase changes initiated this step
-        """
-        phase_changes_initiated = 0
-        
-        for agent_id, action in actions.items():
-            idx = self.agent_name_mapping[agent_id]
-            current_phase = self.intersection_phases[idx]
-            timer = self.phase_timers[idx]
-            
-            # Agent requests a phase change
-            if action == 1 and current_phase == EW_GREEN and timer >= self.min_green_time:
-                self.intersection_phases[idx] = YELLOW_TRANSITION_TO_NS
-                self.phase_timers[idx] = 0
-                self.target_phases[idx] = NS_GREEN
-                phase_changes_initiated += 1
-            elif action == 2 and current_phase == NS_GREEN and timer >= self.min_green_time:
-                self.intersection_phases[idx] = YELLOW_TRANSITION_TO_EW
-                self.phase_timers[idx] = 0
-                self.target_phases[idx] = EW_GREEN
-                phase_changes_initiated += 1
-            
-            # State machine transitions
-            current_phase = self.intersection_phases[idx] # Re-check after action
-            timer = self.phase_timers[idx]
-
-            if current_phase == YELLOW_TRANSITION_TO_NS and timer >= self.yellow_duration:
-                self.intersection_phases[idx] = ALL_RED
-                self.phase_timers[idx] = 0
-            elif current_phase == YELLOW_TRANSITION_TO_EW and timer >= self.yellow_duration:
-                self.intersection_phases[idx] = ALL_RED
-                self.phase_timers[idx] = 0
-            elif current_phase == ALL_RED and timer >= self.all_red_duration:
-                self.intersection_phases[idx] = self.target_phases[idx]
-                self.phase_timers[idx] = 0
-
-        # Increment timers
-        self.phase_timers += 1
-        
-        # Update red phase timers
-        for i in range(self.num_intersections):
-            phase = self.intersection_phases[i]
-            if phase == NS_GREEN:
-                self.red_phase_timers[i, 0] = 0 # NS is green, reset its red timer
-                self.red_phase_timers[i, 1] += 1 # EW is red
-            elif phase == EW_GREEN:
-                self.red_phase_timers[i, 0] += 1 # NS is red
-                self.red_phase_timers[i, 1] = 0 # EW is green, reset its red timer
-            else: # Both are effectively red during transitions
-                self.red_phase_timers[i, 0] += 1
-                self.red_phase_timers[i, 1] += 1
-
-        # Apply light states to actual CARLA traffic lights
-        try:
-            for i in range(self.num_intersections):
-                lights = self.intersection_light_map[i]
-                phase = self.intersection_phases[i]
-                
-                ns_state, ew_state = carla.TrafficLightState.Red, carla.TrafficLightState.Red
-                
-                if phase == NS_GREEN:
-                    ns_state = carla.TrafficLightState.Green
-                elif phase == EW_GREEN:
-                    ew_state = carla.TrafficLightState.Green
-                elif phase == YELLOW_TRANSITION_TO_EW: # NS is yellow
-                    ns_state = carla.TrafficLightState.Yellow
-                elif phase == YELLOW_TRANSITION_TO_NS: # EW is yellow
-                    ew_state = carla.TrafficLightState.Yellow
-                
-                # Apply state to each direction
-                for tl in lights['N'] + lights['S']:
-                    tl.set_state(ns_state)
-                for tl in lights['E'] + lights['W']:
-                    tl.set_state(ew_state)
-        except Exception as e:
-            warnings.warn(f"Error applying light states to CARLA: {e}")
-        
-        return phase_changes_initiated
-
     def _compute_rewards(self, phase_changes):
         """
         Compute rewards for all agents based on traffic conditions.
@@ -700,90 +655,53 @@ class CarlaTrafficEnv(ParallelEnv):
         return rewards
 
     def reset(self, seed=None, options=None):
-        """
-        Reset the environment to initial state.
-        
-        Args:
-            seed (int, optional): Random seed for reproducibility
-            options (dict, optional): Additional reset options
-            
-        Returns:
-            tuple: (observations, infos) for all agents
-        """
         if seed is not None:
             np.random.seed(seed)
         
-        print(f"\n{'='*70}")
-        print(f"EPISODE {self.episode_count + 1} - RESET")
-        print(f"{'='*70}")
+        print(f"\n{'='*70}\nEPISODE {self.episode_count + 1} - RESET\n{'='*70}")
         
-        # Reset agent list
         self.agents = self.possible_agents[:]
-        
-        # Reset rewards and flags
         self.rewards = {agent: 0.0 for agent in self.agents}
         self._cumulative_rewards = {agent: 0.0 for agent in self.agents}
         self.terminations = {agent: False for agent in self.agents}
         self.truncations = {agent: False for agent in self.agents}
         self.infos = {agent: {} for agent in self.agents}
         
-        # Reset tracking
         self.last_waiting_vehicles = {agent_id: 0 for agent_id in self.possible_agents}
         self.cumulative_rewards = {agent_id: 0.0 for agent_id in self.possible_agents}
         
-        # Clean up existing traffic
         print("Cleaning up previous traffic vehicles...")
-        destroyed_count = 0
-        for vehicle in self.traffic_vehicles[:]:
+        for vehicle in self.traffic_vehicles:
             try:
-                if vehicle.is_alive:
-                    vehicle.destroy()
-                    destroyed_count += 1
-            except:
-                pass
-        print(f"✓ Destroyed {destroyed_count} vehicles")
-        
+                if vehicle.is_alive: vehicle.destroy()
+            except: pass
         self.traffic_vehicles.clear()
         self.vehicle_history.clear()
         
-        # Spawn new traffic
         self._spawn_traffic()
         
-        # Reset simulation state
         self.current_step = 0
         self.intersection_phases.fill(NS_GREEN)
         self.phase_timers.fill(0)
         self.red_phase_timers.fill(0)
         self.target_phases.fill(NS_GREEN)
+        self.episode_stats = defaultdict(float)
         
-        # Reset episode statistics
-        self.episode_stats = {
-            'total_wait_time': 0,
-            'total_vehicles_stopped': 0,
-            'phase_changes': 0,
-            'avg_speed': 0.0
-        }
+        # --- FLICKER FIX ---
+        self.is_in_transition.fill(False)
         
-        # Warm up simulation
         print("Warming up simulation...")
-        for _ in range(5):
-            self.world.tick()
+        for _ in range(5): self.world.tick()
         print("✓ Simulation warmed up")
         
-        # Compute initial observations
         observations = self._compute_observations()
         
-        # Initialize last_waiting_vehicles from observations
         for agent_id in self.agents:
             obs = observations[agent_id]
-            # Count vehicles from observation (indices 0-1 are vehicle counts)
-            vehicle_count = int(np.sum(obs[0:2]))
-            self.last_waiting_vehicles[agent_id] = vehicle_count
+            self.last_waiting_vehicles[agent_id] = int(np.sum(obs[0:2]))
         
         self.episode_count += 1
-        
-        print(f"✓ Reset complete - Episode {self.episode_count}")
-        print(f"{'='*70}\n")
+        print(f"✓ Reset complete - Episode {self.episode_count}\n{'='*70}\n")
         
         return observations, self.infos
 
